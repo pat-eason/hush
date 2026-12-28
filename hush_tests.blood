@@ -1,0 +1,52 @@
+namespace hush
+
+test "masks env assignments but keeps names and ordinary values" {
+    assert scrub("GITHUB_TOKEN=abc123 PWD=/Users/x AUTHOR=pat") == "GITHUB_TOKEN=[hushed] PWD=/Users/x AUTHOR=pat"
+}
+
+test "masks several pairs on one process-listing line" {
+    assert scrub("123 node x.js SERVICE_KEY=1 HUB_ACCESS_TOKEN=zz9 DB_PASSWORD=hunter2") == "123 node x.js SERVICE_KEY=1 HUB_ACCESS_TOKEN=[hushed] DB_PASSWORD=[hushed]"
+}
+
+test "masks compose config block scalars" {
+    let src = "  environment:\n    GITHUB_PRIVATE_KEY: |-\n      line one\n      line two\n    PORT: \"3000\"\n"
+    assert scrub(src) == "  environment:\n    GITHUB_PRIVATE_KEY: |-\n[hushed]\n[hushed]\n    PORT: \"3000\"\n"
+}
+
+test "masks json from docker inspect" {
+    assert scrub("    \"API_KEY=abc def\",") == "    \"API_KEY=[hushed]\","
+    assert scrub("{\"client_secret\": \"s3cr3t value\"}") == "{\"client_secret\": \"[hushed]\"}"
+}
+
+test "masks pem blocks, token shapes, bearer headers and url passwords" {
+    assert scrub("-----BEGIN RSA PRIVATE KEY-----\nMIIE\n-----END RSA PRIVATE KEY-----\nok") == "[hushed]\n[hushed]\n[hushed]\nok"
+    assert scrub("found ghp_abcdefghijklmnop1234 here") == "found [hushed] here"
+    assert scrub("Authorization: Bearer abcdefghijklmnop") == "Authorization: Bearer [hushed]"
+    assert scrub("postgres://app:pa55@db:5432/x") == "postgres://app:[hushed]@db:5432/x"
+}
+
+test "leaves ordinary text alone" {
+    let src = "commit 1a2b3c: add primary_key to sort_key, see https://github.com/a/b (task-1)"
+    assert scrub(src) == src
+}
+
+test "a secret value never survives, whatever surrounds it" (seed: u64, mut t: std.Tape) {
+    let names = ["TOKEN", "api_key", "DB_PASSWORD", "clientSecret"]
+    let seps = ["=", ": ", "=\"", "\": \""]
+    let pads = ["", "x ", "  - ", "{\"", "é "]
+    let line = "${pads[t.pick(5)]}${names[t.pick(4)]}${seps[t.pick(4)]}Zq9vLw"
+    assert !scrub(line).contains("Zq9vLw")
+}
+
+test "masks unquoted values with spaces and command-line flags" {
+    assert scrub("  DB_PASSWORD: correct horse battery") == "  DB_PASSWORD: [hushed]"
+    assert scrub("export API_TOKEN=a b c") == "export API_TOKEN=[hushed]"
+    assert scrub("[\"A_SECRET=x y\"]") == "[\"A_SECRET=[hushed]\"]"
+    assert scrub("run --password hunter2 --verbose") == "run --password [hushed] --verbose"
+    assert scrub("--token-file --quiet") == "--token-file --quiet"
+}
+
+test "masks a value listed under a secret name on the line above" {
+    assert scrub("    - name: API_TOKEN\n      value: abc123\n    - name: PORT\n      value: \"3000\"") == "    - name: API_TOKEN\n      value: [hushed]\n    - name: PORT\n      value: \"3000\""
+    assert !scrub("  \"name\": \"DB_PASSWORD\",\n  \"value\": \"hunter2\"").contains("hunter2")
+}
