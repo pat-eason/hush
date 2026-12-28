@@ -1,0 +1,338 @@
+/// hush: mask secrets in command output before it reaches a terminal or a transcript.
+/// `cmd | hush` filters stdin; `hush -- cmd args...` runs cmd and filters both streams.
+/// Best effort: it knows common key names and token shapes, not every secret.
+namespace hush
+
+const MASK: str = "[hushed]"
+
+/// State carried across lines: inside a PEM block, or inside a sensitive YAML block scalar.
+@derive(Copy)
+pub struct State {
+    pem: bool = false
+    block: bool = false
+    block_indent: u64 = 0
+    value_next: bool = false
+}
+
+priv fn is_word(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.'
+}
+
+priv fn upper(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        out.push_byte(if c >= 'a' && c <= 'z' { c - 32 } else { c })
+    }
+    out.to_str() ?? ""
+}
+
+/// Whether a variable or field name says its value is secret.
+pub fn secret_name(name: str) -> bool {
+    let u = upper(name)
+    for w in ["SECRET", "TOKEN", "PASSWORD", "PASSWD", "CREDENTIAL", "COOKIE", "APIKEY", "API_KEY", "API-KEY", "PRIVATE_KEY", "PRIVATEKEY", "ACCESS_KEY", "SIGNING_KEY", "ENCRYPTION_KEY", "AUTHORIZATION"] {
+        if u.contains(w) { return true }
+    }
+    u == "AUTH" || u.ends_with("_AUTH") || u.ends_with("_PASS") || u.ends_with("_PWD") || u.ends_with("_DSN") || u.ends_with("_KEY_B64")
+}
+
+/// Length of a known token shape starting at `at`, or 0.
+priv fn token_len(line: str, at: u64) -> u64 {
+    let n = line.len()
+    for p in ["ghp_", "gho_", "ghs_", "ghu_", "ghr_", "github_pat_", "sk-", "xoxb-", "xoxp-", "xapp-", "lin_api_", "lin_oauth_", "ntn_", "npm_", "AKIA", "ASIA", "AIza", "eyJ"] {
+        let k = p.len()
+        if at + k <= n && starts_at(line, at, p) {
+            let end = at + k
+            while end < n && is_word(line.byte(end)) { end += 1 }
+            if end - at >= k + 12 { return end - at }
+        }
+    }
+    0
+}
+
+priv fn starts_at(line: str, at: u64, p: str) -> bool {
+    if at + p.len() > line.len() { return false }
+    for i in 0..p.len() {
+        if line.byte(at + i) != p.byte(i) { return false }
+    }
+    true
+}
+
+/// Where an unquoted or quoted value starting at `at` ends.
+priv fn value_end(line: str, at: u64, quote: u8) -> u64 {
+    let n = line.len()
+    let i = at
+    while i < n {
+        let c = line.byte(i)
+        if quote != 0 {
+            if c == '\\' { i += 2; continue }
+            if c == quote { break }
+        } else if c == ' ' || c == '\t' || c == ',' || c == ';' || c == '"' || c == '\'' || c == '&' {
+            break
+        }
+        i += 1
+    }
+    if i > n { n } else { i }
+}
+
+/// The index of the `@` closing URL userinfo that starts at `at`, or 0 when there is none.
+priv fn userinfo_end(line: str, at: u64) -> u64 {
+    let n = line.len()
+    let i = at
+    let found: u64 = 0
+    while i < n {
+        let c = line.byte(i)
+        if c == '/' || c == ' ' || c == '"' || c == '\'' { break }
+        if c == '@' { found = i }
+        i += 1
+    }
+    found
+}
+
+@derive(Copy)
+priv struct Hit {
+    from: u64
+    to: u64
+}
+
+/// Whether only indentation, a list dash or `export` stands before `at`.
+priv fn opens_line(line: str, at: u64) -> bool {
+    let before = line[0..at].trim()
+    before == "" || before == "-" || before == "export"
+}
+
+/// The end of an unquoted value that runs to the end of the line, stopping before a further `NAME=`.
+priv fn last_value_end(line: str, from: u64) -> u64 {
+    let n = line.len()
+    for i in from..n {
+        if line.byte(i) == ' ' {
+            let j = i + 1
+            while j < n && is_word(line.byte(j)) { j += 1 }
+            if j > i + 1 && j < n && line.byte(j) == '=' { return i }
+        }
+    }
+    n
+}
+
+/// If a secret-named assignment begins at `at` (the start of a name), the value's span.
+priv fn assignment(line: str, at: u64, name_end: u64) -> Option<Hit> {
+    let n = line.len()
+    if !secret_name(line[at..name_end]) { return .None }
+    let i = name_end
+    if i < n && (line.byte(i) == '"' || line.byte(i) == '\'') { i += 1 }
+    let spaced = i < n && line.byte(i) == ' '
+    while i < n && line.byte(i) == ' ' { i += 1 }
+    if i >= n { return .None }
+    let sep = line.byte(i)
+    // `--token abc` needs no separator.
+    let flag = spaced && line.byte(at) == '-' && sep != '=' && sep != ':' && sep != '-'
+    if !flag {
+        if sep != '=' && sep != ':' { return .None }
+        i += 1
+    }
+    while i < n && line.byte(i) == ' ' { i += 1 }
+    let quote: u8 = 0
+    if i < n && (line.byte(i) == '"' || line.byte(i) == '\'') {
+        quote = line.byte(i)
+        i += 1
+    } else if sep == '=' && at > 0 && (line.byte(at - 1) == '"' || line.byte(at - 1) == '\'') {
+        // A whole `"KEY=a value"` item, as in `docker inspect`.
+        quote = line.byte(at - 1)
+    }
+    for scheme in ["Bearer ", "Basic ", "token "] {
+        if starts_at(line, i, scheme) { i += scheme.len() }
+    }
+    // A value that owns its line (`KEY: a b`, `KEY=a b`) may hold spaces.
+    let end = if quote == 0 && !flag && opens_line(line, at) { last_value_end(line, i) } else { value_end(line, i, quote) }
+    if end == i { return .None }
+    .Some(Hit { from: i, to: end })
+}
+
+/// The next span to mask at or after `at`, when `at` begins one.
+priv fn hit_at(line: str, at: u64) -> Option<Hit> {
+    let n = line.len()
+    let c = line.byte(at)
+    let boundary = at == 0 || !is_word(line.byte(at - 1))
+    if boundary && is_word(c) {
+        let end = at
+        while end < n && is_word(line.byte(end)) { end += 1 }
+        if assignment(line, at, end) is .Some(h) { return .Some(Hit { from: h.from, to: h.to }) }
+        let k = token_len(line, at)
+        if k > 0 { return .Some(Hit { from: at, to: at + k }) }
+    }
+    if boundary && starts_at(line, at, "Bearer ") {
+        let from = at + 7
+        let end = value_end(line, from, 0)
+        if end >= from + 12 { return .Some(Hit { from, to: end }) }
+    }
+    if starts_at(line, at, "://") {
+        let from = at + 3
+        let close = userinfo_end(line, from)
+        if close > from {
+            let i = from
+            while i < close && line.byte(i) != ':' { i += 1 }
+            if i + 1 < close { return .Some(Hit { from: i + 1, to: close }) }
+        }
+    }
+    .None
+}
+
+priv fn scrub_inline(line: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let n = line.len()
+    let copied: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        if hit_at(line, i) is .Some(h) {
+            out.push_str(line[copied..h.from])
+            out.push_str(MASK)
+            copied = h.to
+            i = h.to
+        } else {
+            i += 1
+        }
+    }
+    out.push_str(line[copied..n])
+    out.to_str() ?? MASK
+}
+
+priv fn indent_of(line: str) -> u64 {
+    let i: u64 = 0
+    while i < line.len() && line.byte(i) == ' ' { i += 1 }
+    i
+}
+
+/// Whether `line` opens a YAML block scalar (`KEY: |-`) under a secret name.
+priv fn opens_block(line: str) -> bool {
+    let t = line.trim()
+    for mark in [": |", ": |-", ": |+", ": >", ": >-"] {
+        if t.ends_with(mark) {
+            let name = t[0..t.len() - mark.len()].clone()
+            let bare = name.replace("- ", "").replace("\"", "")
+            return secret_name(bare)
+        }
+    }
+    false
+}
+
+/// A line as `key: value` text, without list dashes, quotes or a trailing comma.
+priv fn bare_line(line: str) -> str {
+    let t = line.trim().replace("\"", "").replace(",", "")
+    if t.starts_with("- ") { return t[2..].clone() }
+    t
+}
+
+/// Masks one line, updating the multi-line state.
+pub fn scrub_line(mut st: State, line: str) -> str {
+    if st.pem {
+        if line.contains("-----END") && line.contains("PRIVATE KEY") { st.pem = false }
+        return MASK
+    }
+    if line.contains("-----BEGIN") && line.contains("PRIVATE KEY") {
+        // A one-line key with escaped newlines also ends here.
+        st.pem = !line.contains("-----END")
+        return MASK
+    }
+    if st.block {
+        if line.trim().is_empty() || indent_of(line) > st.block_indent { return MASK }
+        st.block = false
+    }
+    let bare = bare_line(line)
+    if st.value_next {
+        st.value_next = false
+        // Kubernetes and ECS list a variable as `name: X` with `value: ...` on the next line.
+        if bare.starts_with("value:") {
+            let at = line.find("value") ?? 0
+            let head = line[0..at]
+            if bare.ends_with("|") || bare.ends_with("|-") {
+                st.block = true
+                st.block_indent = indent_of(line)
+                return line.clone()
+            }
+            return "${head}value: $MASK"
+        }
+    }
+    if bare.starts_with("name:") {
+        let name = bare[5..].trim().clone()
+        st.value_next = secret_name(name)
+    }
+    if opens_block(line) {
+        st.block = true
+        st.block_indent = indent_of(line)
+        return line.clone()
+    }
+    scrub_inline(line)
+}
+
+/// Masks a whole text, keeping its line endings.
+pub fn scrub(text: str) -> str {
+    let st = State {}
+    let out: Vec<str> = []
+    for line in text.split("\n") {
+        out.push(scrub_line(mut st, line))
+    }
+    std.text.join(out, "\n")
+}
+
+/// Filters stdin line by line, so `docker logs -f | hush` shows output as it arrives.
+priv fn filter() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let st = State {}
+    let pending = std.bytes.Bytes.new()
+    loop (done: bool = false) {
+        if done { break }
+        let chunk = std.bytes.Bytes.new()
+        let got = std.sys.Stdio.read_in(mut chunk)?
+        pending.push_bytes(chunk.view_of())
+        let data = pending.view_of()
+        let start: u64 = 0
+        let out = std.bytes.Bytes.new()
+        for i in 0..data.len() {
+            if data[i] == '\n' {
+                out.push_str(scrub_line(mut st, std.text.from_utf8_lossy(data[start..i])))
+                out.push_byte('\n')
+                start = i + 1
+            }
+        }
+        let rest = std.bytes.Bytes.new()
+        rest.push_bytes(data[start..data.len()])
+        if got == 0 && rest.len() > 0 {
+            out.push_str(scrub_line(mut st, std.text.from_utf8_lossy(rest.view_of())))
+        }
+        std.sys.Stdio.write_out(out.view_of())?
+        pending = move rest
+        continue(got == 0)
+    }
+}
+
+/// Runs `argv`, masks both streams, and returns its exit status.
+priv fn wrap(argv: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let cmd = std.sys.command(argv[1])
+    for i in 2..argv.len() { std.sys.arg(mut cmd, argv[i]) }
+    let res = std.sys.Process.run_status(cmd)?
+    std.sys.Stdio.write_out(scrub(res.stdout))?
+    std.sys.Stdio.write_err_bytes(std.bytes.of_str(scrub(res.stderr)))?
+    match res.status {
+        .Code(c) => c,
+        _ => 1,
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Process } {
+    let argv = std.os.args()
+    try {
+        if argv.len() >= 2 && argv[0] == "--" {
+            wrap(argv)?
+        } else if argv.len() == 0 {
+            filter()?
+            0
+        } else {
+            std.sys.Stdio.eprintln("usage: cmd | hush    or    hush -- cmd args...")
+            2
+        }
+    } catch {
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("hush: ${std.sys.IoError { path, kind }}")
+            1
+        }
+    }
+}
