@@ -30,7 +30,7 @@ priv fn upper(s: str) -> str {
 /// Whether a variable or field name says its value is secret.
 pub fn secret_name(name: str) -> bool {
     let u = upper(name)
-    for w in ["SECRET", "TOKEN", "PASSWORD", "PASSWD", "CREDENTIAL", "COOKIE", "APIKEY", "API_KEY", "API-KEY", "PRIVATE_KEY", "PRIVATEKEY", "ACCESS_KEY", "SIGNING_KEY", "ENCRYPTION_KEY", "AUTHORIZATION"] {
+    for w in ["SECRET", "TOKEN", "PASSWORD", "PASSWD", "CREDENTIAL", "COOKIE", "APIKEY", "API_KEY", "API-KEY", "PRIVATE_KEY", "PRIVATEKEY", "ACCESS_KEY", "SIGNING_KEY", "ENCRYPTION_KEY", "SYMMETRIC_KEY", "AUTHORIZATION", "WEBHOOK_URL", "WEBHOOKURL", "SONAR.LOGIN"] {
         if u.contains(w) { return true }
     }
     u == "AUTH" || u.ends_with("_AUTH") || u.ends_with("_PASS") || u.ends_with("_PWD") || u.ends_with("_DSN") || u.ends_with("_KEY_B64")
@@ -39,7 +39,7 @@ pub fn secret_name(name: str) -> bool {
 /// Length of a known token shape starting at `at`, or 0.
 priv fn token_len(line: str, at: u64) -> u64 {
     let n = line.len()
-    for p in ["ghp_", "gho_", "ghs_", "ghu_", "ghr_", "github_pat_", "sk-", "xoxb-", "xoxp-", "xapp-", "lin_api_", "lin_oauth_", "ntn_", "npm_", "AKIA", "ASIA", "AIza", "eyJ"] {
+    for p in ["ghp_", "gho_", "ghs_", "ghu_", "ghr_", "github_pat_", "sk-", "xoxb-", "xoxp-", "xapp-", "lin_api_", "lin_oauth_", "ntn_", "npm_", "sk_live_", "sk_test_", "rk_live_", "SG.", "sqp_", "squ_", "sqa_", "whsec_", "glpat-", "hvs.", "AKIA", "ASIA", "AIza", "eyJ"] {
         let k = p.len()
         if at + k <= n && starts_at(line, at, p) {
             let end = at + k
@@ -47,7 +47,18 @@ priv fn token_len(line: str, at: u64) -> u64 {
             if end - at >= k + 12 { return end - at }
         }
     }
-    0
+    twilio_len(line, at)
+}
+
+/// Length of a Twilio key (`SK` and 32 hex digits) starting at `at`, or 0.
+priv fn twilio_len(line: str, at: u64) -> u64 {
+    if !starts_at(line, at, "SK") || at + 34 > line.len() { return 0 }
+    for i in at + 2..at + 34 {
+        let c = line.byte(i)
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { return 0 }
+    }
+    if at + 34 < line.len() && is_word(line.byte(at + 34)) { return 0 }
+    34
 }
 
 priv fn starts_at(line: str, at: u64, p: str) -> bool {
@@ -148,6 +159,31 @@ priv fn assignment(line: str, at: u64, name_end: u64) -> Option<Hit> {
     .Some(Hit { from: i, to: end })
 }
 
+/// The password span of `-u user:password` or `--user user:password` starting at `at`.
+priv fn user_flag(line: str, at: u64) -> Option<Hit> {
+    if at > 0 && line.byte(at - 1) != ' ' { return .None }
+    let n = line.len()
+    let i: u64 = 0
+    if starts_at(line, at, "-u ") { i = at + 3 } else if starts_at(line, at, "--user ") { i = at + 7 } else { return .None }
+    let quote: u8 = 0
+    if i < n && (line.byte(i) == '"' || line.byte(i) == '\'') {
+        quote = line.byte(i)
+        i += 1
+    }
+    let end = value_end(line, i, quote)
+    let colon = i
+    while colon < end && line.byte(colon) != ':' { colon += 1 }
+    let from = colon + 1
+    if from >= end || line.byte(from) == '$' { return .None }
+    // `docker run -u 1000:1000` and `chown -u node:node` name a user and group.
+    if line[i..colon] == line[from..end] { return .None }
+    for j in from..end {
+        let c = line.byte(j)
+        if c < '0' || c > '9' { return .Some(Hit { from, to: end }) }
+    }
+    .None
+}
+
 /// The next span to mask at or after `at`, when `at` begins one.
 priv fn hit_at(line: str, at: u64) -> Option<Hit> {
     let n = line.len()
@@ -165,8 +201,20 @@ priv fn hit_at(line: str, at: u64) -> Option<Hit> {
         let end = value_end(line, from, 0)
         if end >= from + 12 { return .Some(Hit { from, to: end }) }
     }
+    if c == '-' && user_flag(line, at) is .Some(h) { return .Some(Hit { from: h.from, to: h.to }) }
+    // A chat webhook URL is itself the credential.
+    for hook in ["hooks.slack.com/services/", "hooks.slack.com/triggers/", "hooks.slack.com/workflows/"] {
+        if c == 'h' && starts_at(line, at, hook) {
+            let from = at + hook.len()
+            let end = value_end(line, from, 0)
+            if end > from { return .Some(Hit { from, to: end }) }
+        }
+    }
     if starts_at(line, at, "://") {
         let from = at + 3
+        // A token used as the username: the password beside it is often a dummy.
+        let k = token_len(line, from)
+        if k > 0 { return .Some(Hit { from, to: from + k }) }
         let close = userinfo_end(line, from)
         if close > from {
             let i = from

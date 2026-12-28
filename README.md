@@ -57,8 +57,10 @@ Two ways to run it:
 - YAML block values (`KEY: |-`) and `name:` / `value:` pairs under those names
 - `--password x` style flags
 - PEM private key blocks
-- Known token prefixes (GitHub, Slack, Linear, Notion, npm, AWS, Google, `sk-`, JWTs) and `Bearer` values
-- Passwords in URLs
+- Known token shapes (GitHub, GitLab, Slack, Linear, Notion, npm, AWS, Google, Stripe, SendGrid, Twilio, Sonar, `sk-`, JWTs) and `Bearer` values
+- Slack webhook URLs
+- Passwords in URLs, and tokens used as the URL username
+- The password in `-u user:password` and `--user user:password`
 
 ## What it misses
 
@@ -66,6 +68,8 @@ Two ways to run it:
 - An unquoted value with spaces in the middle of a line (only the first word gets masked)
 - Short flags like `-p hunter2`
 - Base64 blobs under ordinary keys (think a Kubernetes `Secret`)
+
+The shapes were checked against secrets found in real commit history; the tests use made-up copies of them.
 
 ## Limits of `--` mode
 
