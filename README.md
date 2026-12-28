@@ -14,6 +14,27 @@ DATABASE_URL: postgres://app:[hushed]@db:5432/app
 
 `hush` is best effort: it knows common variable names and token shapes, not every secret. Clean output is not proof that nothing leaked.
 
+## Handoff prompt
+
+Paste this into your coding agent:
+
+```text
+Set up hush for me.
+
+1. Clone https://github.com/pat-eason/hush into a new directory and read README.md.
+2. Get Blood 0.0.25. If `blood` is already installed, run `blood toolchain install 0.0.25`.
+   If not, download https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh,
+   read it, run `sh install.sh --version 0.0.25` and add ~/.blood/bin to PATH.
+3. In the clone, run `blood test`, then `blood build hush.main -o bin/hush`. Stop and report any failure.
+4. Check it with a made-up value: `echo "API_TOKEN=not-a-real-secret" | ./bin/hush`
+   should print `API_TOKEN=[hushed]`.
+
+Rules: never test with real secrets or print environment variables. hush is best effort,
+so keep treating its output as possibly sensitive. Ask before putting it on PATH.
+To change the code, read https://github.com/anomalyco/blood/blob/v0.0.25/skills/blood/SKILL.md first,
+add a test with a synthetic value, and work on a branch.
+```
+
 ## Build
 
 You'll need Blood 0.0.25 (pre-alpha) and Clang 16+; I've only built and tried it on macOS arm64.
