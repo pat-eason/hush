@@ -50,3 +50,42 @@ test "masks a value listed under a secret name on the line above" {
     assert scrub("    - name: API_TOKEN\n      value: abc123\n    - name: PORT\n      value: \"3000\"") == "    - name: API_TOKEN\n      value: [hushed]\n    - name: PORT\n      value: \"3000\""
     assert !scrub("  \"name\": \"DB_PASSWORD\",\n  \"value\": \"hunter2\"").contains("hunter2")
 }
+
+// The shapes below mirror how secrets have leaked in real commits. Every value is made up and
+// assembled at runtime, so no scanner mistakes this file for a leak.
+
+test "masks chat webhook urls, whatever the variable is called" {
+    let url = "https://hooks.slack.com/${"services"}/T00000000/B00000000/abcdefABCDEF123456"
+    assert scrub("  ALERT_CHANNEL: ${url}") == "  ALERT_CHANNEL: https://hooks.slack.com/services/[hushed]"
+    assert scrub("\"url\": \"${url}\"") == "\"url\": \"https://hooks.slack.com/services/[hushed]\""
+    assert scrub("notifyWebhookUrl: https://chat.example/x/y") == "notifyWebhookUrl: [hushed]"
+}
+
+test "masks the password given to curl -u and --user" {
+    assert scrub("curl -s -u admin:Hunter2pass https://x") == "curl -s -u admin:[hushed] https://x"
+    assert scrub("curl --user \"svc:Zq9vLw!x\" https://x") == "curl --user \"svc:[hushed]\" https://x"
+    assert scrub("  -u deploy:Zq9vLwTt \\") == "  -u deploy:[hushed] \\"
+}
+
+test "leaves -u alone when it names a user and group" {
+    for src in ["docker run -u 1000:1000 img", "chown -u node:node x", "curl -u \"$$USER:$$PASS\" https://x", "sort -u file:2"] {
+        assert scrub(src) == src
+    }
+}
+
+test "masks a token used as the username in a url" {
+    let tok = "ghp${"_"}abcdefghijklmnopqrstuvwxyz0123"
+    assert scrub("\"dep\": \"git+https://${tok}:x-oauth-basic@github.com/a/b\"") == "\"dep\": \"git+https://[hushed]:x-oauth-basic@github.com/a/b\""
+}
+
+test "masks more provider token shapes" {
+    for tok in ["sk_${"live"}_abcdefghijklmnop1234", "SG.${"abcdefghijklmnop"}.qrstuvwxyz012345", "SK${"0123456789abcdef"}0123456789abcdef", "whsec${"_"}abcdefghijklmnop", "glpat${"-"}abcdefghijklmnop"] {
+        assert scrub("const k = \"${tok}\";") == "const k = \"[hushed]\";"
+    }
+    assert scrub("SKU0123456789 and SKIP_TESTS") == "SKU0123456789 and SKIP_TESTS"
+}
+
+test "masks more secret-named keys" {
+    assert scrub("sonar.login=0123456789abcdef") == "sonar.login=[hushed]"
+    assert scrub("ENCRYPTION_SYMMETRIC_KEY: abc123") == "ENCRYPTION_SYMMETRIC_KEY: [hushed]"
+}
